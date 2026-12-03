@@ -22,7 +22,7 @@ from nemo_core.files import read_text_file
 from nemo_core.settings import Settings, journal_write
 
 APP_NAME = "Немо"
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 REPO_URL = "https://github.com/wonbix1409/nemo"
 CONTACT_EMAIL = "hello@tselikom.ru"
 KIND_NAMES = {
@@ -112,6 +112,7 @@ class NemoApp:
                          padx=10, pady=8, selectbackground="#2d4f6c", borderwidth=0)
         t.tag_configure("token", background=TOKEN_BG, foreground="#9ff3e6")
         t.tag_configure("restored", background="#3a3320", foreground="#ffe7a3")
+        t.tag_configure("suspect", background="#4a1f1f", foreground="#ffb4ad", underline=True)
         return t
 
     def _build_ui(self):
@@ -292,8 +293,12 @@ class NemoApp:
         out, n, missing = self.session.restore(text, ner=self.ner if self.ner.ready else None)
         self._set(self.result, out)
         self._highlight(self.result, "restored", self.session.last_spans)
+        self._highlight(self.result, "suspect", self.session.last_suspect)
         self._journal("возврат", [it.kind for it in self._restored_items(text)])
         msg = f"Возвращено значений: {n}."
+        if self.session.last_suspect:
+            msg += (f" Подчёркнуто ФИО: {len(self.session.last_suspect)}. "
+                    "Склонение не сошлось с исходным, проверьте.")
         if missing:
             msg += f" Не нашлось в сеансе: {', '.join(sorted(set(missing))[:5])}."
         self.status_var.set(msg)
