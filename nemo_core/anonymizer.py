@@ -11,8 +11,8 @@ from .declension import (decline_person, decline_place, detect_case, gender_of,
                          infer_case, normalize_case)
 from . import vault
 from .detectors import (LABELS, Entity, NatashaNER, find_custom, find_optional, find_regex,
-                        fullness, is_patronymic, normalize_fio, person_signature,
-                        resolve_overlaps, same_person, trim_person)
+                        _norm_patronymic, _norm_surname, fullness, is_patronymic, normalize_fio,
+                        person_signature, resolve_overlaps, same_person, trim_person)
 
 
 def person_form(sig: dict) -> str:
@@ -22,6 +22,93 @@ def person_form(sig: dict) -> str:
     if sig.get("name"):
         return "ИО"
     return "ИНИЦ" if sig.get("surn") else ""
+
+def _plain(w: str) -> str:
+    return w.lower().replace("ё", "е")
+
+
+def _name_forms(name: str, vocab) -> set[str]:
+    from .detectors import _raw_parse
+    try:
+        parses = _raw_parse(vocab, name.lower())
+    except Exception:
+        return set()
+    return {_plain(f.word) for p in parses if "Name" in p.tag for f in p.lexeme}
+
+
+_CASE_ENDINGS = {"а", "я", "у", "ю", "ом", "ем", "ём", "е", "и", "ой", "ей", "ым", "им", "ого", "его",
+                 "ому", "ему", "ую", "юю", "ая", "яя", "ии", "ью"}
+_DECLINABLE_SURN = ("ов", "ев", "ёв", "ин", "ын", "ова", "ева", "ёва", "ина", "ына",
+                    "ский", "цкий", "ская", "цкая")
+
+
+def _surname_form_ok(orig: str, form: str) -> bool:
+    """Фамилия в косвенном падеже сводится к исходной: по правилам (-ов, -ин, -ский)
+    или как основа + падежное окончание (Абрамян → Абрамяна). Двойные фамилии по частям."""
+    o, f = _plain(orig), _plain(form)
+    if o == f:
+        return True
+    if "-" in o:
+        op, fp = o.split("-"), f.split("-")
+        return len(op) == len(fp) and all(_surname_form_ok(a, b) for a, b in zip(op, fp))
+    back = {_norm_surname(form, g) for g in ("masc", "femn")} - {None}
+    if o in {_plain(b) for b in back}:
+        return True
+    # основа + падежное окончание: Абрамян+а, Гогол(ь)+я, Шульг(а)+и, Толст(ой)+ого
+    if o.endswith(("ий", "ый", "ой")):
+        stem = o[:-2]
+    elif o.endswith(("а", "я", "ь", "й")):
+        stem = o[:-1]
+    elif o[-1] in "оеиуыэю":
+        return False                                # Головко, Ли: несклоняемые, совпали бы выше
+    else:
+        stem = o
+    return f.startswith(stem) and f[len(stem):] in _CASE_ENDINGS
+
+
+def check_person_form(original: str, declined: str, variants=(), vocab=None) -> bool | None:
+    """Проверка склонённого ФИО после возврата.
+
+    True: форма встречалась в исходном документе или каждое слово сводится к исходному:
+    фамилия и отчество обратно по правилам, имя по словарю (есть среди его форм).
+    False: не сводится, стоит перепроверить глазами. None: проверить нечем."""
+    if declined == original or declined in variants:
+        return True
+    dw, ow = declined.split(), original.split()
+    if len(dw) != len(ow):
+        return False
+    if any("." in w for w in ow):
+        roles = ["init" if "." in w else "surn" for w in ow]
+    elif len(ow) == 3 and is_patronymic(ow[2]):
+        roles = ["surn", "name", "patr"]
+    elif len(ow) == 2 and is_patronymic(ow[1]):
+        roles = ["name", "patr"]
+    else:
+        return None                          # «Кира Лебедева»: где имя, где фамилия, не понять
+    changed = any(_plain(d) != _plain(o) for d, o in zip(dw, ow))
+    for role, d, o in zip(roles, dw, ow):
+        if _plain(d) == _plain(o):
+            # «Корнилова Вероники Андреевны»: остальное склонилось, а склоняемая фамилия нет
+            if (role == "surn" and changed and len(roles) == 3
+                    and _plain(o).endswith(_DECLINABLE_SURN)):
+                return False
+            continue
+        if role == "init":
+            return False
+        if role == "patr":
+            if _plain(_norm_patronymic(d)[0]) != _plain(o):
+                return False
+        elif role == "surn":
+            if not _surname_form_ok(o, d):
+                return False
+        elif role == "name":
+            if vocab is None:
+                continue                     # без словаря имя не проверить
+            forms = _name_forms(o, vocab)
+            if forms and _plain(d) not in forms:
+                return False
+    return True
+
 
 AI_HINT = (
     "Важно: в тексте ниже персональные данные заменены метками в квадратных скобках, "
@@ -65,6 +152,7 @@ class Session:
         self.manual: list[str] = []            # фразы, которые пользователь скрыл вручную
         self.updated: float = time.time()      # когда сеанс последний раз менялся
         self.last_spans: list[tuple[int, int]] = []
+        self.last_suspect: list[tuple[int, int]] = []   # склонённые ФИО, которые не прошли проверку
 
     # ------------------------------------------------------------ скрытие
     def _token_for(self, e: Entity) -> str:
@@ -168,7 +256,7 @@ class Session:
         vocab = ner._parts["vocab"] if (ner is not None and ner.ready) else None
         missing: list[str] = []
         count = 0
-        out, pos, spans = [], 0, []
+        out, pos, spans, suspect = [], 0, [], []
         for m in RE_TOKEN.finditer(text):
             label = m.group("l1") or m.group("l2")
             num = m.group("n1") or m.group("n2")
@@ -187,6 +275,7 @@ class Session:
                 guess, sure = infer_case(text[:m.start()], vocab)
                 if guess and (sure or not case):
                     case = guess
+            base = value
             if case and it.kind == "PER":
                 value = decline_person(value, case, vocab, gender_of(it.value.split()))
             elif case and it.kind == "LOC":
@@ -194,9 +283,12 @@ class Session:
             start = sum(len(x) for x in out)
             out.append(value)
             spans.append((start, start + len(value)))
+            if it.kind == "PER" and check_person_form(base, value, it.variants, vocab) is False:
+                suspect.append((start, start + len(value)))
             count += 1
         out.append(text[pos:])
         self.last_spans = spans
+        self.last_suspect = suspect
         return "".join(out), count, missing
 
     # ------------------------------------------------------------ хранение

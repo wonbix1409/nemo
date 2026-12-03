@@ -268,3 +268,47 @@ def test_money_does_not_eat_sentence_period():
     from nemo_core.detectors import find_optional
     assert [e.text for e in find_optional("на сумму 4 870 500 рублей.", {"MONEY"})] == ["4 870 500 рублей"]
     assert [e.text for e in find_optional("цена 1 250 000,00 руб. итого", {"MONEY"})] == ["1 250 000,00 руб."]
+
+
+# ---------------------------------------------------------------- проверка форм после возврата
+
+def test_restored_forms_pass_check(ner):
+    from nemo_core.anonymizer import check_person_form
+    from nemo_core.declension import decline_person
+    vocab = ner._parts["vocab"]
+    names = ["Белоусов Аркадий Геннадьевич", "Корнилова Вероника Андреевна", "Ткаченко Ольга Владимировна",
+             "Сокольский Пётр Львович", "Абрамян Ашот Гургенович", "Петрова-Водкина Мария Ивановна",
+             "Толстой Лев Николаевич", "Белоусов А.Г.", "Аркадий Геннадьевич"]
+    for n in names:
+        for c in ("рд", "дт", "вн", "тв", "пр"):
+            assert check_person_form(n, decline_person(n, c, vocab), (), vocab) is not False, (n, c)
+
+
+def test_broken_forms_are_flagged(ner):
+    from nemo_core.anonymizer import check_person_form
+    vocab = ner._parts["vocab"]
+    for orig, bad in [("Белоусов Аркадий Геннадьевич", "Белоусова Аркадия Геннадиевича"),   # отчество
+                      ("Шпаков Дмитрий Олегович", "Шпака Дмитрия Олеговича"),             # фамилия
+                      ("Корнилова Вероника Андреевна", "Корнилова Вероники Андреевны"),   # фамилия не склонилась
+                      ("Белоусов А.Г.", "Белоусова А.Г"),                                 # инициалы
+                      ("Аркадий Геннадьевич", "Аркадию Генадьевичу")]:
+        assert check_person_form(orig, bad, (), vocab) is False, bad
+
+
+def test_form_seen_in_document_is_trusted():
+    from nemo_core.anonymizer import check_person_form
+    assert check_person_form("Шпаков Дмитрий Олегович", "Шпака Дмитрия Олеговича",
+                             ["Шпака Дмитрия Олеговича"]) is True
+    assert check_person_form("Кира Лебедева", "Киры Лебедевой") is None
+
+
+def test_restore_marks_suspect(ner, monkeypatch):
+    from nemo_core import anonymizer
+    s = Session()
+    masked, _ = s.anonymize("Директор Белоусов Аркадий Геннадьевич подписал договор.", ner=ner)
+    out, _, _ = s.restore("Проверьте полномочия [ЧЕЛОВЕК_1|рд].", ner=ner)
+    assert out.endswith("Белоусова Аркадия Геннадьевича.") and s.last_suspect == []
+    monkeypatch.setattr(anonymizer, "decline_person", lambda v, c, *a: "Белоусова Аркадия Геннадиевича")
+    out, _, _ = s.restore("Проверьте полномочия [ЧЕЛОВЕК_1|рд].", ner=ner)
+    a, b = s.last_suspect[0]
+    assert out[a:b] == "Белоусова Аркадия Геннадиевича"
